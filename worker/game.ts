@@ -1,31 +1,59 @@
-type Question = { text: string; image: string; options: string[]; correct: number; seconds: number; explanation: string };
+import { type Question, type QuizBlock, fromLegacyQuestions, flattenBlocks, playableBlocks, questionAt, MAX_BLOCKS, MAX_QUESTIONS } from "../src/quiz.ts";
 type Player = { id: string; name: string; token: string; score: number; correct: number };
 type Answer = { choice: number; at: number; points?: number };
-type Room = { code: string; host: string; title: string; limit: number; questions: Question[]; players: Player[]; phase: "lobby"|"question"|"reveal"|"scores"|"finished"; index: number; started: number; deadline: number; answers: Record<string, Answer>; speedBonus: boolean };
+type Room = { code: string; host: string; title: string; limit: number; blocks: QuizBlock[]; players: Player[]; phase: "lobby"|"question"|"reveal"|"scores"|"finished"; index: number; started: number; deadline: number; answers: Record<string, Answer>; speedBonus: boolean };
 const token = () => crypto.randomUUID() + crypto.randomUUID().slice(0,8);
 const fail = (message: string, status=400) => Response.json({ error:message }, { status, headers:{"Cache-Control":"no-store"} });
 const ok = (value: unknown) => Response.json(value,{headers:{"Cache-Control":"no-store"}});
-function validateQuestions(input: unknown): Question[] {
-  if (!Array.isArray(input) || !input.length || input.length > 60) throw new Error("Нужно от 1 до 60 вопросов.");
-  return input.map((q: any, i: number) => {
-    if(typeof q.text!=="string" || !q.text.trim() || q.text.length>350) throw new Error("Заполни текст вопроса "+(i+1)+".");
-    if(!Array.isArray(q.options) || q.options.length!==4 || q.options.some((v: unknown)=>typeof v!=="string"||!v.trim()||v.length>180)) throw new Error("Заполни четыре варианта вопроса "+(i+1)+".");
-    if(!Number.isInteger(q.correct)||q.correct<0||q.correct>3) throw new Error("Выбери верный ответ вопроса "+(i+1)+".");
-    const image = String(q.image || "");
-    if(image && !(image.startsWith("/quiz-") || /^https:\/\//.test(image) || /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image))) throw new Error("Используй HTTPS-ссылку или загрузи изображение.");
-    if(image.length>180000) throw new Error("Слишком большое изображение вопроса "+(i+1)+".");
-    return {text:q.text.trim(),image,options:q.options.map((x:string)=>x.trim()),correct:q.correct,seconds:Math.max(5,Math.min(120,Math.round(Number(q.seconds)||25))),explanation:String(q.explanation||"").slice(0,500)};
+function validateQuestions(input:unknown, blockTitle:string, usedIds:Set<string>):Question[] {
+  if(!Array.isArray(input))throw Error("Неверный список вопросов в блоке «"+blockTitle+"».");
+  return input.map((q:any,i:number)=>{
+    const where=" в блоке «"+blockTitle+"», вопрос "+(i+1)+".";
+    if(!q||typeof q.text!=="string"||!q.text.trim()||q.text.length>350)throw Error("Заполни текст"+where);
+    if(!Array.isArray(q.options)||q.options.length!==4||q.options.some((v:unknown)=>typeof v!=="string"||!v.trim()||v.length>180))throw Error("Заполни четыре варианта"+where);
+    if(!Number.isInteger(q.correct)||q.correct<0||q.correct>3)throw Error("Выбери верный ответ"+where);
+    const image=validateImage(q.image,where), answerImage=validateImage(q.answerImage,where);
+    const id=validId(q.id)?q.id:crypto.randomUUID();
+    if(usedIds.has(id))throw Error("Повторяется ID вопроса"+where);
+    usedIds.add(id);
+    return {id,text:q.text.trim(),image,answerImage,options:q.options.map((x:string)=>x.trim()),correct:q.correct,explanation:String(q.explanation||"").slice(0,500)};
   });
+}
+function validateImage(value:unknown,where:string):string{
+  const image=String(value||"");
+  if(image&&!(image.startsWith("/quiz-")||/^https:\/\//.test(image)||/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image)))throw Error("Используй HTTPS-ссылку или загрузи изображение"+where);
+  if(image.length>180000)throw Error("Слишком большое изображение"+where);
+  return image;
+}
+const validId=(id:unknown):id is string=>typeof id==="string"&&/^[a-zA-Z0-9_-]{1,100}$/.test(id);
+function validateBlocks(input:unknown,legacy:unknown):QuizBlock[]{
+  const data=input===undefined?[{id:"legacy-block",title:"Основной блок",questions:legacy}]:input;
+  if(!Array.isArray(data)||!data.length||data.length>MAX_BLOCKS)throw Error("Нужно от 1 до "+MAX_BLOCKS+" блоков.");
+  let total=0;const blockIds=new Set<string>(),questionIds=new Set<string>();
+  const blocks=data.map((b:any,i:number)=>{
+    if(!b||typeof b.title!=="string"||!b.title.trim()||b.title.length>80)throw Error("Укажи название блока "+(i+1)+".");
+    const id=validId(b.id)?b.id:crypto.randomUUID();
+    if(blockIds.has(id))throw Error("Повторяется ID блока.");blockIds.add(id);
+    if(!Array.isArray(b.questions))throw Error("Неверный список вопросов в блоке «"+b.title+"».");
+    total+=b.questions.length;if(total>MAX_QUESTIONS)throw Error("Можно добавить не более "+MAX_QUESTIONS+" вопросов.");
+    return {id,title:b.title.trim(),questions:validateQuestions(b.questions,b.title.trim(),questionIds)};
+  });
+  if(!total)throw Error("Добавь хотя бы один вопрос в любой блок.");
+  return blocks;
+}
+function parseRoom(raw:string):Room{
+  const {questions,...room}=JSON.parse(raw);
+  return {...room,blocks:Array.isArray(room.blocks)?room.blocks:fromLegacyQuestions(questions||[])};
 }
 const cleanTitle=(v:unknown)=>String(v||"Новогодний квиз").trim().slice(0,80)||"Новогодний квиз";
 const cleanLimit=(v:unknown)=>Math.max(1,Math.min(20,Math.round(Number(v)||5)));
 function view(room:Room, auth:string, includeQuestions=true, revision=0) {
-  const host=auth===room.host, player=room.players.find(p=>p.token===auth), q=room.questions[room.index];
+  const host=auth===room.host, player=room.players.find(p=>p.token===auth), current=questionAt(room.blocks,room.index),q=current?.question;
   const revealed=["reveal","scores","finished"].includes(room.phase);
   const showQ=q && room.phase!=="lobby";
-  const question=showQ ? {text:q.text,image:q.image,options:q.options,seconds:q.seconds,...(host||revealed?{correct:q.correct,explanation:q.explanation}:{})}:null;
+  const question=showQ ? {text:q.text,image:q.image,options:q.options,...(host||revealed?{correct:q.correct,explanation:q.explanation,answerImage:q.answerImage||""}:{})}:null;
   const players=room.players.map(p=>({id:p.id,name:p.name,score:p.score,correct:p.correct,answered:!!room.answers[p.id],...(host||revealed?{choice:room.answers[p.id]?.choice,points:room.answers[p.id]?.points}:{})}));
-  return {revision,code:room.code,title:room.title,limit:room.limit,phase:room.phase,index:room.index,total:room.questions.length,question,players,answered:players.filter(p=>p.answered).length,started:room.started,deadline:room.deadline,serverNow:Date.now(),speedBonus:room.speedBonus,me:player?{id:player.id,name:player.name,score:player.score,answer:room.answers[player.id]??null}:null,isHost:host,...(host&&includeQuestions?{questions:room.questions}:{})};
+  return {revision,code:room.code,title:room.title,limit:room.limit,phase:room.phase,index:room.index,total:flattenBlocks(room.blocks).length,block:current?.block??null,blockCount:playableBlocks(room.blocks).length,nextBlockTitle:current&&questionAt(room.blocks,room.index+1)?.block.id!==current.block.id?questionAt(room.blocks,room.index+1)?.block.title??null:null,question,players,answered:players.filter(p=>p.answered).length,started:room.started,deadline:room.deadline,serverNow:Date.now(),speedBonus:false,me:player?{id:player.id,name:player.name,score:player.score,answer:room.answers[player.id]??null}:null,isHost:host,...(host&&includeQuestions?{blocks:room.blocks,questions:flattenBlocks(room.blocks)}:{})};
 }
 async function load(db:D1Database, code:string) { return db.prepare("SELECT data, revision FROM rooms WHERE code = ?").bind(code).first<{data:string,revision:number}>(); }
 const codeOf=(v:unknown)=>String(v||"").trim().toUpperCase();
@@ -34,18 +62,18 @@ export async function GET(req:Request, db:D1Database) {
     const code=codeOf(new URL(req.url).searchParams.get("code"));
     const row=await load(db, code);
     if(!row)return fail("Комната не найдена. Проверь код.",404);
-    return ok(view(JSON.parse(row.data),req.headers.get("x-quiz-token")||"",new URL(req.url).searchParams.get("editor")==="1",row.revision));
+    return ok(view(parseRoom(row.data),req.headers.get("x-quiz-token")||"",new URL(req.url).searchParams.get("editor")==="1",row.revision));
   } catch(e:any) {return fail(e.message,500);}
 }
 function openQuestion(r:Room,index:number) {
-  r.index=index;r.phase="question";r.answers={};r.started=Date.now();r.deadline=r.started+r.questions[index].seconds*1000;
+  r.index=index;r.phase="question";r.answers={};r.started=Date.now();r.deadline=0;
 }
 function reveal(r:Room) {
   if(r.phase!=="question")throw new Error("Вопрос уже закрыт.");
-  const q=r.questions[r.index];
+  const q=questionAt(r.blocks,r.index)!.question;
   for(const p of r.players) {
     const a=r.answers[p.id]; if(!a)continue;
-    a.points=a.choice===q.correct?1000+(r.speedBonus?Math.round(500*Math.max(0,Math.min(1,(r.deadline-a.at)/(r.deadline-r.started)))):0):0;
+    a.points=a.choice===q.correct?1000:0;
     p.score+=a.points;if(a.choice===q.correct)p.correct++;
   }
   r.phase="reveal";
@@ -55,11 +83,11 @@ export async function POST(req:Request, db:D1Database) {
     const raw=await req.text();if(raw.length>1600000)return fail("Слишком большой объём данных.",413);
     const b=JSON.parse(raw);
     if(b.action==="create") {
-      const questions=validateQuestions(b.questions);
+      const blocks=validateBlocks(b.blocks,b.questions);
       for(let i=0;i<8;i++) {
         const rand=crypto.getRandomValues(new Uint32Array(1))[0];
         const code=String(100000+rand%900000);
-        const r:Room={code,host:token(),title:cleanTitle(b.title),limit:cleanLimit(b.limit),questions,players:[],phase:"lobby",index:-1,started:0,deadline:0,answers:{},speedBonus:b.speedBonus!==false};
+        const r:Room={code,host:token(),title:cleanTitle(b.title),limit:cleanLimit(b.limit),blocks,players:[],phase:"lobby",index:-1,started:0,deadline:0,answers:{},speedBonus:false};
         if(new TextEncoder().encode(JSON.stringify(r)).length>1550000)return fail("Слишком большой объём изображений. Используй HTTPS-ссылки.",413);
         const result=await db.prepare("INSERT OR IGNORE INTO rooms (code,revision,data,updated) VALUES (?,0,?,?)").bind(code,JSON.stringify(r),Date.now()).run();
         if(result.meta.changes)return ok({code,token:r.host,state:view(r,r.host)});
@@ -68,7 +96,7 @@ export async function POST(req:Request, db:D1Database) {
     const code=codeOf(b.code), auth=String(req.headers.get("x-quiz-token")||"");
     for(let retry=0;retry<8;retry++) {
       const row=await load(db, code);if(!row)return fail("Комната не найдена.",404);
-      const r:Room=JSON.parse(row.data);
+      const r:Room=parseRoom(row.data);
       let newToken=auth;
       if(b.action==="join") {
         if(r.phase!=="lobby")return fail("Игра уже началась.");
@@ -79,7 +107,7 @@ export async function POST(req:Request, db:D1Database) {
         newToken=token();r.players.push({name,id:crypto.randomUUID().slice(0,12),token:newToken,score:0,correct:0});
       } else if(b.action==="answer") {
         const p=r.players.find(p=>p.token===auth);if(!p)return fail("Сначала подключись к игре.",403);
-        if(r.phase!=="question" || r.index!==b.index || Date.now()>r.deadline)return fail("Приём ответов завершён.");
+        if(r.phase!=="question" || r.index!==b.index)return fail("Приём ответов завершён.");
         if(r.answers[p.id])return ok({state:view(r,auth,true,row.revision)});
         if(!Number.isInteger(b.choice)||b.choice<0||b.choice>3)return fail("Выбери вариант ответа.");
         r.answers[p.id]={choice:b.choice,at:Date.now()};
@@ -88,7 +116,7 @@ export async function POST(req:Request, db:D1Database) {
         switch(b.action) {
           case "update":
             if(r.phase!=="lobby")return fail("Редактирование доступно до старта.");
-            r.questions=validateQuestions(b.questions);r.title=cleanTitle(b.title);r.limit=Math.max(r.players.length,cleanLimit(b.limit));r.speedBonus=b.speedBonus!==false;break;
+            r.blocks=validateBlocks(b.blocks,b.questions);r.title=cleanTitle(b.title);r.limit=Math.max(r.players.length,cleanLimit(b.limit));r.speedBonus=false;break;
           case "remove":
             if(r.phase!=="lobby")return fail("Игроков можно удалять только до старта.");
             r.players=r.players.filter(p=>p.id!==b.id);break;
@@ -101,7 +129,7 @@ export async function POST(req:Request, db:D1Database) {
             r.phase="scores";break;
           case "next":
             if(!["reveal","scores"].includes(r.phase))return fail("Сначала покажи правильный ответ.");
-            if(r.index===r.questions.length-1)r.phase="finished";else openQuestion(r,r.index+1);
+            if(r.index===flattenBlocks(r.blocks).length-1)r.phase="finished";else openQuestion(r,r.index+1);
             break;
           case "restart":
             r.phase="lobby";r.index=-1;r.answers={};r.started=0;r.deadline=0;

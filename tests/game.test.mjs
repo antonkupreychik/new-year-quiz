@@ -51,3 +51,59 @@ test('QR matrix supports expected short link and rejects oversized input',()=>{
  assert.equal(m.length,37);assert.ok(m.every(row=>row.length===37));
  assert.equal(m[3][3],true);assert.equal(m[3][1],false);assert.equal(qrMatrix('a'.repeat(107)),null);
 });
+
+test('block CRUD, reordered rounds, no time limit, answer image hidden until reveal',async()=>{
+ const db=database();
+ const send=async(action,body={},token='')=>{const r=await POST(new Request('https://test/api/game',{method:'POST',headers:{'x-quiz-token':token},body:JSON.stringify({action,...body})}),db);return [r.status,await r.json()]};
+ const get=async(code,token='',include=false)=>{const r=await GET(new Request('https://test/api/game?code='+code+(include?'&editor=1':''),{headers:{'x-quiz-token':token}}),db);return await r.json()};
+ const qa={...qs[0],id:'qa',text:'First question',image:'https://example.test/question.jpg',answerImage:'https://example.test/answer.jpg'};
+ const qb={...qs[1],id:'qb',text:'Second question',answerImage:'https://example.test/answer-b.jpg'};
+ const qc={...qs[0],id:'qc',text:'Third question'};
+ const draft=[{id:'a',title:'Round A',questions:[qa,qb]},{id:'empty',title:'Empty draft',questions:[]},{id:'b',title:'Round B',questions:[qc]}];
+ const [status,c]=await send('create',{title:'Grouped quiz',limit:5,blocks:draft,speedBonus:true});
+ assert.equal(status,200);const code=c.code,host=c.token;
+ assert.equal(c.state.total,3);assert.equal(c.state.blockCount,2);assert.equal(c.state.blocks.length,3);
+ assert.equal((await get(code)).blocks,undefined);
+ // Edit: rename, reorder, move, add, delete; empty block is preserved, not played.
+ const changed=[{id:'b',title:'Renamed B',questions:[qc,qb]},{id:'new',title:'New block',questions:[]},{id:'a',title:'Round A',questions:[qa]}];
+ assert.equal((await send('update',{code,blocks:changed,title:'Grouped quiz',limit:5},host))[0],200);
+ assert.deepEqual((await get(code,host,true)).blocks.map(b=>b.title),['Renamed B','New block','Round A']);
+ assert.equal((await send('update',{code,blocks:[{id:'same',title:'x',questions:[qa]},{id:'same',title:'y',questions:[qb]}]},host))[0],400);
+ assert.equal((await send('update',{code,blocks:[{id:'x',title:'x',questions:[qa,qa]}]},host))[0],400);
+ const [,p]=await send('join',{code,name:'Player'});
+ const started=await send('start',{code},host);assert.equal(started[0],200);
+ assert.equal(started[1].state.block.title,'Renamed B');
+ assert.equal(started[1].state.question.text,'Third question');assert.equal(started[1].state.block.questionIndex,0);
+ assert.equal(started[1].state.deadline,0);
+ assert.equal((await get(code,p.token)).question.answerImage,undefined);
+ // With deadline = 0 (long past), answers still accepted until host reveals.
+ assert.equal((await send('answer',{code,index:0,choice:qc.correct},p.token))[0],200);
+ assert.equal((await send('reveal',{code},host))[1].state.players[0].score,1000);
+ assert.equal((await send('answer',{code,index:0,choice:qc.correct},p.token))[0],400);
+ const next=await send('next',{code},host);
+ assert.equal(next[1].state.question.text,'Second question');assert.equal(next[1].state.block.questionIndex,1);assert.equal(next[1].state.nextBlockTitle,'Round A');
+ const publicQuestion=(await get(code)).question;
+ assert.equal(publicQuestion.correct,undefined);assert.equal(publicQuestion.explanation,undefined);assert.equal(publicQuestion.answerImage,undefined);
+ await send('answer',{code,index:1,choice:qb.correct},p.token);
+ const revealed=await send('reveal',{code},host);
+ assert.equal(revealed[1].state.question.answerImage,qb.answerImage);
+ assert.equal((await get(code,p.token)).question.answerImage,qb.answerImage);
+ const last=await send('next',{code},host);
+ assert.equal(last[1].state.block.title,'Round A');
+ assert.equal(last[1].state.block.index,1);
+ assert.equal(last[1].state.block.total,2);
+ assert.equal(last[1].state.question.image,qa.image);
+ assert.equal(last[1].state.nextBlockTitle,null);
+ assert.equal((await send('update',{code,blocks:draft},host))[0],400);
+});
+test('legacy room with flat questions can be read and converted on update',async()=>{
+ const db=database();const code='123456',host='legacy-host';
+ await db.prepare('INSERT INTO rooms (code,revision,data,updated) VALUES (?,0,?,?)').bind(code,JSON.stringify({code,host,title:'Old',limit:5,questions:qs,players:[],phase:'lobby',index:-1,started:0,deadline:0,answers:{},speedBonus:true}),Date.now()).run();
+ const res=await GET(new Request('https://test/api/game?code='+code+'&editor=1',{headers:{'x-quiz-token':host}}),db);
+ const s=await res.json();
+ assert.equal(s.blocks[0].title,'Основной блок');assert.equal(s.total,2);assert.equal(s.blocks[0].questions[0].answerImage,'');
+ const edit=await POST(new Request('https://test/api/game',{method:'POST',headers:{'x-quiz-token':host},body:JSON.stringify({action:'update',code,blocks:s.blocks,title:'Old',limit:5})}),db);
+ assert.equal(edit.status,200);
+ const stored=await db.prepare('SELECT data FROM rooms WHERE code=?').bind(code).first();
+ assert.ok(JSON.parse(stored.data).blocks);assert.equal(JSON.parse(stored.data).questions,undefined);
+});
