@@ -27,3 +27,5 @@ body{background:radial-gradient(ellipse at 8% 0%,#fffaf1 0%,transparent 60%),var
 @media(prefers-reduced-motion:reduce){.tv-question,.block-intro,.podium{animation:none}}
 @media(max-width:850px){.tv-meta{display:none}.tv-tools{gap:6px}.music-controls{gap:5px}.tv-tool{font-size:.75rem;padding:8px}.tv-top{gap:8px}.tv-screen{padding:15px}.hero{min-height:280px;background-position:63% center}.hero-art{width:50%}.block-intro{min-height:65vh}.tv-results .board{grid-template-columns:1fr}.tv-results .rankname,.tv-results .rankrow>strong{font-size:1.1rem}}
 @media(max-width:480px){.music-controls .btn span{display:none}.music-controls input{width:50px}.hero{background-position:60% center;min-height:250px}.hero-year{right:15px;font-size:.85rem}.tv-question .option{font-size:.9rem;padding:9px}.podium-place{padding:12px 6px}.podium{gap:6px}.tv-top .brand{font-size:16px}.tv-top .brandmark{width:32px;height:32px;font-size:25px}.hero-art{right:0}.tv-screen.phase-lobby .tv-lobby{align-content:center}.tv-lobby .qrpanel{max-width:240px}.tv-results .board{max-height:50vh}}
+
+.tv-screen .centerstate{min-height:0;flex:1}
