@@ -42,11 +42,21 @@ npm run build
 1. Войдите в [Cloudflare Dashboard](https://dash.cloudflare.com/), используя бесплатный аккаунт.
 2. В Workers & Pages → Create application → GitHub выберите репозиторий `antonkupreychik/new-year-quiz` (разрешите Cloudflare доступ к этому репозиторию).
 3. Имя Worker: `new-year-quiz`. Ветка: `main`. Root: корень репозитория. Build command: `npm run build`. Deploy command: `npm run publish:worker`.
-4. При первом деплое Wrangler автоматически создаст D1 и привяжет её к Worker. Команда публикации затем применит миграции к созданной базе. После успешного завершения откройте выданный Cloudflare адрес `*.workers.dev`. Следующие push в main запускают автоматическую сборку.
+4. Скрипт публикации запрашивает список D1, переиспользует базу по имени или создаёт её при отсутствии, применяет миграции с найденным ID и только затем публикует Worker. После успешного завершения откройте выданный Cloudflare адрес `*.workers.dev`. Следующие push в main запускают автоматическую сборку.
 
-Альтернатива: вручную через Wrangler (`npx wrangler login`, затем `npm run deploy`). Если автоматическое создание базы недоступно (например, из-за прав токена), создайте D1 с именем `new-year-quiz` в панели и укажите её `database_id` в `wrangler.jsonc`.
+Альтернатива: вручную через Wrangler (`npx wrangler login`, затем `npm run deploy`). Если автоматическое создание базы недоступно (например, из-за прав токена), создайте D1 с именем `new-year-quiz` в панели или укажите её `database_id` в `wrangler.jsonc`. Скрипт не пересоздаёт существующую БД и не удаляет данные.
+
+### Вариант с GitHub Actions (единое место для логов)
+
+По умолчанию автоматический deploy из Actions выключен, чтобы не дублировать Cloudflare Builds. Чтобы переключиться:
+
+1. В Cloudflare создайте API token, ограниченный нужным аккаунтом, с правами Workers Scripts Edit и D1 Edit, а также необходимыми правами чтения аккаунта. Не публикуйте токен.
+2. В GitHub → Settings → Secrets and variables → Actions → Secrets сохраните `CLOUDFLARE_ACCOUNT_ID` и `CLOUDFLARE_API_TOKEN`.
+3. В разделе Variables добавьте `CF_WORKER_URL` со ссылкой на опубликованный Worker. После отключения автоматического Cloudflare Builds установите `CF_DEPLOY_ENABLED=true` для запуска на каждый push в main. До этого можно вручную запустить Deploy to Cloudflare через Actions.
+4. Теперь логи установки, тестов, сборки, миграций, деплоя и проверки `/api/health` доступны в GitHub Actions.
 
 Документация:
+- [Workers via GitHub Actions](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/)
 - [Workers Builds / Git integration](https://developers.cloudflare.com/workers/ci-cd/builds/)
 - [Workers free plan limits](https://developers.cloudflare.com/workers/platform/limits/)
 - [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/)

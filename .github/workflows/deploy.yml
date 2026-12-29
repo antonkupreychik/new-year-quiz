@@ -1,0 +1,43 @@
+name: Deploy to Cloudflare
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: cloudflare-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    # Opt-in to automatic deployment only after disabling Cloudflare's own Git build.
+    if: github.event_name == 'workflow_dispatch' || vars.CF_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Migrate D1 and deploy Worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in repository Actions secrets."
+            exit 1
+          fi
+          npm run publish:worker
+      - name: Check production health
+        if: vars.CF_WORKER_URL != ''
+        env:
+          WORKER_URL: ${{ vars.CF_WORKER_URL }}
+        run: curl --fail-with-body --retry 4 --retry-all-errors --retry-delay 3 --max-time 30 "${WORKER_URL%/}/api/health"
