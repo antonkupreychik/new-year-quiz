@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import {GET,POST} from '../worker/game.ts';
+import {qrMatrix} from '../src/qr.ts';
+function database(){
+ const db=new DatabaseSync(':memory:');
+ db.exec(readFileSync(new URL('../migrations/0001_rooms.sql',import.meta.url),'utf8'));
+ return {prepare(sql){const stmt=db.prepare(sql);return {bind(...params){return {async first(){return stmt.get(...params)||null},async run(){const r=stmt.run(...params);return {meta:{changes:r.changes}}}}}}}};
+}
+const qs=[{text:'Test 1',image:'',options:['a','b','c','d'],correct:1,seconds:25,explanation:'b'}, {text:'Test 2',image:'',options:['a','b','c','d'],correct:3,seconds:25,explanation:'d'}];
+test('Room, 5 phones, answers, reveal, leaderboard and replay',async()=>{
+ const db=database();
+ const send=async(action,body={},token='')=>{const r=await POST(new Request('https://test/api/game',{method:'POST',headers:{'x-quiz-token':token},body:JSON.stringify({action,...body})}),db);return [r.status,await r.json()]};
+ const get=async(code,token='',include=false)=>{const r=await GET(new Request('https://test/api/game?code='+code+(include?'&editor=1':''),{headers:{'x-quiz-token':token}}),db);return await r.json()};
+ const [status,c]=await send('create',{title:'Test',limit:5,questions:qs,speedBonus:false});
+ assert.equal(status,200);const code=c.code,host=c.token;assert.equal(c.state.phase,'lobby');
+ assert.equal((await get(code,host,true)).questions.length,2);
+ assert.equal((await get(code,host)).questions,undefined);
+ assert.equal((await get(code)).questions,undefined);
+ assert.equal((await send('start',{code},host))[0],400);
+ const all=await Promise.all(Array.from({length:5},(_,i)=>send('join',{code,name:'Player '+i})));
+ assert.ok(all.every(([s])=>s===200));const tokens=all.map(([,r])=>r.token);
+ assert.equal((await send('join',{code,name:'Extra'}))[0],400);
+ assert.equal((await send('start',{code},tokens[0]))[0],403);
+ assert.equal((await send('start',{code},host))[0],200);
+ const publicQ=(await get(code)).question;assert.equal(publicQ.correct,undefined);assert.equal(publicQ.explanation,undefined);
+ assert.equal((await get(code,host,true)).question.correct,1);
+ assert.equal((await send('answer',{code,index:1,choice:1},tokens[0]))[0],400);
+ const answers=await Promise.all(tokens.map((t,i)=>send('answer',{code,index:0,choice:i%2===0?1:3},t)));
+ assert.ok(answers.every(([s])=>s===200));
+ assert.equal((await get(code)).answered,5);
+ assert.equal((await send('answer',{code,index:0,choice:0},tokens[0]))[1].state.me.answer.choice,1);
+ const reveal=await send('reveal',{code},host);
+ assert.equal(reveal[1].state.question.correct,1);
+ assert.equal(reveal[1].state.players.map(p=>p.score).sort().join(','),'0,0,1000,1000,1000');
+ assert.equal((await send('reveal',{code},host))[0],400);
+ assert.equal((await send('answer',{code,index:0,choice:1},tokens[0]))[0],400);
+ assert.equal((await send('scores',{code},host))[1].state.phase,'scores');
+ assert.equal((await send('next',{code},host))[1].state.index,1);
+ assert.equal((await get(code,tokens[0])).me.answer,null);
+ await send('answer',{code,index:1,choice:3},tokens[0]);
+ await send('reveal',{code},host);
+ assert.equal((await send('next',{code},host))[1].state.phase,'finished');
+ assert.equal((await get(code,tokens[0])).me.score,2000);
+ const restart=await send('restart',{code},host);assert.equal(restart[1].state.phase,'lobby');assert.ok(restart[1].state.players.every(p=>p.score===0));
+});
+test('QR matrix supports expected short link and rejects oversized input',()=>{
+ const m=qrMatrix('https://new-year-quiz.example.workers.dev/?role=player&code=123456');
+ assert.equal(m.length,37);assert.ok(m.every(row=>row.length===37));
+ assert.equal(m[3][3],true);assert.equal(m[3][1],false);assert.equal(qrMatrix('a'.repeat(107)),null);
+});
