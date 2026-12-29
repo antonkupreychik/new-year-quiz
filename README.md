@@ -39,13 +39,12 @@ npm run build
 
 ### Первичная настройка
 
-1. Создайте D1 database с именем `new-year-quiz` в Cloudflare Dashboard (Storage & databases → D1), либо выполните `npx wrangler login` и `npx wrangler d1 create new-year-quiz`.
-2. Скопируйте ID созданной БД в `wrangler.jsonc` вместо нулевого UUID. Это идентификатор ресурса, не секрет. Сделайте commit/push.
-3. Однократно примените миграции: `npm run db:migrate` после входа в Wrangler.
-4. В Cloudflare Workers & Pages → Create application → GitHub выберите `antonkupreychik/new-year-quiz`. Имя Worker должно быть `new-year-quiz`. Root: корень репозитория, build: `npm run build`, deploy: `npx wrangler deploy`. Выберите ветку main.
-5. После деплоя откройте выданный Cloudflare адрес `*.workers.dev`. Следующие push в main запускают автоматическую сборку. Если в будущем появятся миграции, примените их до деплоя.
-   
-Альтернатива: вручную через Wrangler (`npx wrangler login`, затем `npm run deploy`).
+1. Войдите в [Cloudflare Dashboard](https://dash.cloudflare.com/), используя бесплатный аккаунт.
+2. В Workers & Pages → Create application → GitHub выберите репозиторий `antonkupreychik/new-year-quiz` (разрешите Cloudflare доступ к этому репозиторию).
+3. Имя Worker: `new-year-quiz`. Ветка: `main`. Root: корень репозитория. Build command: `npm run build`. Deploy command: `npm run publish:worker`.
+4. При первом деплое Wrangler автоматически создаст D1 и привяжет её к Worker. Команда публикации затем применит миграции к созданной базе. После успешного завершения откройте выданный Cloudflare адрес `*.workers.dev`. Следующие push в main запускают автоматическую сборку.
+
+Альтернатива: вручную через Wrangler (`npx wrangler login`, затем `npm run deploy`). Если автоматическое создание базы недоступно (например, из-за прав токена), создайте D1 с именем `new-year-quiz` в панели и укажите её `database_id` в `wrangler.jsonc`.
 
 Документация:
 - [Workers Builds / Git integration](https://developers.cloudflare.com/workers/ci-cd/builds/)
@@ -60,4 +59,4 @@ npm run build
 
 ## Данные и ограничения
 
-Не добавляйте секреты Cloudflare в репозиторий. Нулевой ID D1 подходит только для локальной эмуляции и требует замены перед публикацией. Демонстрационное изображение северного сияния создано специально для проекта, не является документальной фотографией. Реальную игру лучше наполнить своими вопросами и изображениями.
+Не добавляйте секреты Cloudflare в репозиторий. Идентификатор D1 не хранится в исходном коде: Wrangler автоматически создаёт или переиспользует привязанный ресурс. Демонстрационное изображение северного сияния создано специально для проекта, не является документальной фотографией. Реальную игру лучше наполнить своими вопросами и изображениями.
