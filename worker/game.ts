@@ -1,7 +1,7 @@
 import { type Question, type QuizBlock, fromLegacyQuestions, flattenBlocks, playableBlocks, questionAt, MAX_BLOCKS, MAX_QUESTIONS } from "../src/quiz.ts";
 type Player = { id: string; name: string; token: string; score: number; correct: number };
 type Answer = { choice: number; at: number; points?: number };
-type Room = { code: string; host: string; title: string; limit: number; blocks: QuizBlock[]; players: Player[]; phase: "lobby"|"question"|"reveal"|"scores"|"finished"; index: number; started: number; deadline: number; answers: Record<string, Answer>; speedBonus: boolean };
+type Room = { code: string; host: string; title: string; limit: number; blocks: QuizBlock[]; players: Player[]; phase: "lobby"|"intro"|"question"|"reveal"|"scores"|"finished"; index: number; started: number; deadline: number; answers: Record<string, Answer>; speedBonus: boolean };
 const token = () => crypto.randomUUID() + crypto.randomUUID().slice(0,8);
 const fail = (message: string, status=400) => Response.json({ error:message }, { status, headers:{"Cache-Control":"no-store"} });
 const ok = (value: unknown) => Response.json(value,{headers:{"Cache-Control":"no-store"}});
@@ -50,7 +50,7 @@ const cleanLimit=(v:unknown)=>Math.max(1,Math.min(20,Math.round(Number(v)||5)));
 function view(room:Room, auth:string, includeQuestions=true, revision=0) {
   const host=auth===room.host, player=room.players.find(p=>p.token===auth), current=questionAt(room.blocks,room.index),q=current?.question;
   const revealed=["reveal","scores","finished"].includes(room.phase);
-  const showQ=q && room.phase!=="lobby";
+  const showQ=q && (room.phase==="question"||room.phase==="reveal");
   const question=showQ ? {text:q.text,image:q.image,options:q.options,...(host||revealed?{correct:q.correct,explanation:q.explanation,answerImage:q.answerImage||""}:{})}:null;
   const players=room.players.map(p=>({id:p.id,name:p.name,score:p.score,correct:p.correct,answered:!!room.answers[p.id],...(host||revealed?{choice:room.answers[p.id]?.choice,points:room.answers[p.id]?.points}:{})}));
   return {revision,code:room.code,title:room.title,limit:room.limit,phase:room.phase,index:room.index,total:flattenBlocks(room.blocks).length,block:current?.block??null,blockCount:playableBlocks(room.blocks).length,nextBlockTitle:current&&questionAt(room.blocks,room.index+1)?.block.id!==current.block.id?questionAt(room.blocks,room.index+1)?.block.title??null:null,question,players,answered:players.filter(p=>p.answered).length,started:room.started,deadline:room.deadline,serverNow:Date.now(),speedBonus:false,me:player?{id:player.id,name:player.name,score:player.score,answer:room.answers[player.id]??null}:null,isHost:host,...(host&&includeQuestions?{blocks:room.blocks,questions:flattenBlocks(room.blocks)}:{})};
@@ -59,14 +59,27 @@ async function load(db:D1Database, code:string) { return db.prepare("SELECT data
 const codeOf=(v:unknown)=>String(v||"").trim().toUpperCase();
 export async function GET(req:Request, db:D1Database) {
   try {
-    const code=codeOf(new URL(req.url).searchParams.get("code"));
+    const params=new URL(req.url).searchParams;
+    const code=codeOf(params.get("code"));
     const row=await load(db, code);
     if(!row)return fail("Комната не найдена. Проверь код.",404);
-    return ok(view(parseRoom(row.data),req.headers.get("x-quiz-token")||"",new URL(req.url).searchParams.get("editor")==="1",row.revision));
+    const auth=req.headers.get("x-quiz-token")||"";
+    if(params.get("editor")!=="1" && params.get("since")===String(row.revision))return new Response(null,{status:304,headers:{"Cache-Control":"no-store"}});
+    return ok(view(parseRoom(row.data),auth,params.get("editor")==="1",row.revision));
   } catch(e:any) {return fail(e.message,500);}
 }
 function openQuestion(r:Room,index:number) {
   r.index=index;r.phase="question";r.answers={};r.started=Date.now();r.deadline=0;
+}
+// Block introductions and questions both require an explicit host action.
+function enterBlock(r:Room,index:number){
+  r.index=index;r.phase="intro";r.answers={};r.started=0;r.deadline=0;
+}
+function advance(r:Room){
+  const next=questionAt(r.blocks,r.index+1);
+  if(!next){r.phase="finished";return;}
+  if(next.block.questionIndex===0)enterBlock(r,r.index+1);
+  else openQuestion(r,r.index+1);
 }
 function reveal(r:Room) {
   if(r.phase!=="question")throw new Error("Вопрос уже закрыт.");
@@ -99,12 +112,16 @@ export async function POST(req:Request, db:D1Database) {
       const r:Room=parseRoom(row.data);
       let newToken=auth;
       if(b.action==="join") {
+        // A valid stored player session can reconnect even after the game starts.
+        // A client-generated random token also makes a lost join response retryable.
+        const existing=r.players.find(p=>p.token===auth);
+        if(existing)return ok({token:existing.token,state:view(r,auth,false,row.revision)});
         if(r.phase!=="lobby")return fail("Игра уже началась.");
         const name=String(b.name||"").trim().slice(0,30);
         if(!name)return fail("Введи имя.");
         if(r.players.length>=r.limit)return fail("Все места заняты.");
         if(r.players.some(p=>p.name.toLowerCase()===name.toLowerCase()))return fail("Это имя уже занято.");
-        newToken=token();r.players.push({name,id:crypto.randomUUID().slice(0,12),token:newToken,score:0,correct:0});
+        newToken=auth!==r.host&&/^[0-9a-f-]{36}[0-9a-f]{8}$/.test(auth)?auth:token();r.players.push({name,id:crypto.randomUUID().slice(0,12),token:newToken,score:0,correct:0});
       } else if(b.action==="answer") {
         const p=r.players.find(p=>p.token===auth);if(!p)return fail("Сначала подключись к игре.",403);
         if(r.phase!=="question" || r.index!==b.index)return fail("Приём ответов завершён.");
@@ -113,6 +130,7 @@ export async function POST(req:Request, db:D1Database) {
         r.answers[p.id]={choice:b.choice,at:Date.now()};
       } else {
         if(auth!==r.host)return fail("Только ведущий управляет игрой.",403);
+        if(b.expectedPhase!==undefined && (b.expectedPhase!==r.phase||b.expectedIndex!==r.index))return fail("Состояние игры изменилось. Проверь текущий экран.",409);
         switch(b.action) {
           case "update":
             if(r.phase!=="lobby")return fail("Редактирование доступно до старта.");
@@ -122,14 +140,20 @@ export async function POST(req:Request, db:D1Database) {
             r.players=r.players.filter(p=>p.id!==b.id);break;
           case "start":
             if(r.phase!=="lobby"||!r.players.length)return fail("Дождись хотя бы одного игрока.");
-            openQuestion(r,0);break;
+            enterBlock(r,0);break;
+          case "open":
+            if(r.phase!=="intro")return fail("Сначала перейди к блоку.");
+            openQuestion(r,r.index);break;
+          case "skip":
+            if(r.phase!=="question")return fail("Пропустить можно только открытый вопрос.");
+            r.answers={};advance(r);break;
           case "reveal":reveal(r);break;
           case "scores":
             if(r.phase!=="reveal")return fail("Сначала покажи правильный ответ.");
             r.phase="scores";break;
           case "next":
             if(!["reveal","scores"].includes(r.phase))return fail("Сначала покажи правильный ответ.");
-            if(r.index===flattenBlocks(r.blocks).length-1)r.phase="finished";else openQuestion(r,r.index+1);
+            advance(r);
             break;
           case "restart":
             r.phase="lobby";r.index=-1;r.answers={};r.started=0;r.deadline=0;
@@ -139,7 +163,7 @@ export async function POST(req:Request, db:D1Database) {
       }
       const data=JSON.stringify(r);if(new TextEncoder().encode(data).length>1550000)return fail("Слишком большой объём данных.",413);
       const result=await db.prepare("UPDATE rooms SET data=?, revision=revision+1, updated=? WHERE code=? AND revision=?").bind(data,Date.now(),code,row.revision).run();
-      if(result.meta.changes)return ok({token:newToken,state:view(r,newToken,true,row.revision+1)});
+      if(result.meta.changes)return ok({token:newToken,state:view(r,newToken,b.action==="update",row.revision+1)});
     }
     return fail("Комната обновляется. Попробуй ещё раз.",409);
   }catch(e:any){return fail(e?.message||"Ошибка сервера.");}

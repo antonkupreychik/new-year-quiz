@@ -24,7 +24,9 @@ test('Room, 5 phones, answers, reveal, leaderboard and replay',async()=>{
  assert.ok(all.every(([s])=>s===200));const tokens=all.map(([,r])=>r.token);
  assert.equal((await send('join',{code,name:'Extra'}))[0],400);
  assert.equal((await send('start',{code},tokens[0]))[0],403);
- assert.equal((await send('start',{code},host))[0],200);
+ assert.equal((await send('start',{code},host))[1].state.phase,'intro');
+ assert.equal((await get(code)).question,null);
+ assert.equal((await send('open',{code},host))[0],200);
  const publicQ=(await get(code)).question;assert.equal(publicQ.correct,undefined);assert.equal(publicQ.explanation,undefined);
  assert.equal((await get(code,host,true)).question.correct,1);
  assert.equal((await send('answer',{code,index:1,choice:1},tokens[0]))[0],400);
@@ -71,7 +73,8 @@ test('block CRUD, reordered rounds, no time limit, answer image hidden until rev
  assert.equal((await send('update',{code,blocks:[{id:'same',title:'x',questions:[qa]},{id:'same',title:'y',questions:[qb]}]},host))[0],400);
  assert.equal((await send('update',{code,blocks:[{id:'x',title:'x',questions:[qa,qa]}]},host))[0],400);
  const [,p]=await send('join',{code,name:'Player'});
- const started=await send('start',{code},host);assert.equal(started[0],200);
+ const intro=await send('start',{code},host);assert.equal(intro[1].state.phase,'intro');assert.equal(intro[1].state.question,null);
+ const started=await send('open',{code},host);assert.equal(started[0],200);
  assert.equal(started[1].state.block.title,'Renamed B');
  assert.equal(started[1].state.question.text,'Third question');assert.equal(started[1].state.block.questionIndex,0);
  assert.equal(started[1].state.deadline,0);
@@ -88,7 +91,8 @@ test('block CRUD, reordered rounds, no time limit, answer image hidden until rev
  const revealed=await send('reveal',{code},host);
  assert.equal(revealed[1].state.question.answerImage,qb.answerImage);
  assert.equal((await get(code,p.token)).question.answerImage,qb.answerImage);
- const last=await send('next',{code},host);
+ const nextBlock=await send('next',{code},host);assert.equal(nextBlock[1].state.phase,'intro');assert.equal(nextBlock[1].state.question,null);
+ const last=await send('open',{code},host);
  assert.equal(last[1].state.block.title,'Round A');
  assert.equal(last[1].state.block.index,1);
  assert.equal(last[1].state.block.total,2);
@@ -106,4 +110,31 @@ test('legacy room with flat questions can be read and converted on update',async
  assert.equal(edit.status,200);
  const stored=await db.prepare('SELECT data FROM rooms WHERE code=?').bind(code).first();
  assert.ok(JSON.parse(stored.data).blocks);assert.equal(JSON.parse(stored.data).questions,undefined);
+});
+
+test('reconnect after a lost join response, skip, stale commands, and conditional polling',async()=>{
+ const db=database();
+ const send=async(action,body={},token='')=>{const r=await POST(new Request('https://test/api/game',{method:'POST',headers:{'x-quiz-token':token},body:JSON.stringify({action,...body})}),db);return [r.status,await r.json()]};
+ const get=async(code,token='',since)=>GET(new Request('https://test/api/game?code='+code+(since===undefined?'':'&since='+since),{headers:{'x-quiz-token':token}}),db);
+ const [,c]=await send('create',{questions:qs});const code=c.code,host=c.token;
+ const token=crypto.randomUUID()+crypto.randomUUID().slice(0,8);
+ const [j,p]=await send('join',{code,name:'Alex'},token);assert.equal(j,200);assert.equal(p.token,token);
+ const retry=await send('join',{code,name:'Alex'},token);assert.equal(retry[1].state.players.length,1);assert.equal(retry[1].state.me.id,p.state.me.id);
+ const rev=retry[1].state.revision;assert.equal((await get(code,token,rev)).status,304);
+ const intro=await send('start',{code},host);assert.equal(intro[1].state.phase,'intro');assert.equal((await get(code,token,rev)).status,200);
+ assert.equal((await send('answer',{code,index:0,choice:1},token))[0],400);
+ assert.equal((await send('open',{code},token))[0],403);
+ await send('open',{code},host);
+ assert.equal((await send('join',{code,name:'Alex'},token))[0],200);
+ assert.equal((await send('join',{code,name:'New'}))[0],400);
+ assert.equal((await send('answer',{code,index:0,choice:1},token))[0],200);
+ const reconnect=await (await get(code,token)).json();assert.equal(reconnect.me.answer.choice,1);
+ const skipped=await send('skip',{code,expectedPhase:'question',expectedIndex:0},host);
+ assert.equal(skipped[1].state.index,1);assert.equal(skipped[1].state.players[0].score,0);assert.equal(skipped[1].state.answered,0);
+ assert.equal((await send('skip',{code,expectedPhase:'question',expectedIndex:0},host))[0],409);
+ assert.equal((await send('answer',{code,index:0,choice:1},token))[0],400);
+ assert.equal((await send('skip',{code},token))[0],403);
+ await send('skip',{code,expectedPhase:'question',expectedIndex:1},host);
+ const end=await (await get(code,token)).json();
+ assert.equal(end.phase,'finished');assert.equal(end.question,null);assert.equal(end.me.score,0);
 });
