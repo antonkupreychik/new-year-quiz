@@ -58,3 +58,25 @@ test('400 MiB media budget applies across uploads and cancellation releases rese
  const first=reservations[0];assert.equal((await req(first.url,'DELETE',null,{'x-upload-token':first.token})).status,200);
  assert.equal((await start()).status,200);
 });
+
+
+test('large video: bounded browser ranges retain exact bytes and support seeking',async()=>{
+ const req=client(),payload=new Uint8Array(3*MEDIA_CHUNK+91);
+ payload.set([0,0,0,24,102,116,121,112,109,112,52,50]);
+ for(let i=12;i<payload.length;i++)payload[i]=i%251;
+ const {url,token}=await (await req('/api/media','POST',JSON.stringify({mime:'video/mp4',size:payload.length}))).json();
+ for(let i=0;i<Math.ceil(payload.length/MEDIA_CHUNK);i++)assert.equal((await req(url+'/'+i,'PUT',payload.slice(i*MEDIA_CHUNK,(i+1)*MEDIA_CHUNK),{'x-upload-token':token})).status,200);
+ assert.equal((await req(url+'/finish','POST',null,{'x-upload-token':token})).status,200);
+ let offset=0;while(offset<payload.length){
+   const response=await req(url,'GET',null,{range:'bytes='+offset+'-'});
+   assert.equal(response.status,206);
+   const length=Math.min(MEDIA_CHUNK,payload.length-offset);
+   assert.equal(response.headers.get('content-range'),`bytes ${offset}-${offset+length-1}/${payload.length}`);
+   assert.deepEqual(new Uint8Array(await response.arrayBuffer()),payload.slice(offset,offset+length));
+   offset+=length;
+ }
+ const start=MEDIA_CHUNK-15,end=MEDIA_CHUNK+31;
+ const seek=await req(url,'GET',null,{range:`bytes=${start}-${end}`});
+ assert.deepEqual(new Uint8Array(await seek.arrayBuffer()),payload.slice(start,end+1));
+ assert.deepEqual(new Uint8Array(await (await req(url)).arrayBuffer()),payload);
+});

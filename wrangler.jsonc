@@ -3,8 +3,34 @@
   "name": "new-year-quiz",
   "main": "worker/index.ts",
   "compatibility_date": "2026-05-15",
-  "assets": { "directory": "./dist", "binding": "ASSETS", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*"] },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*"
+    ]
+  },
   "d1_databases": [
-    { "binding": "DB", "database_name": "new-year-quiz", "migrations_dir": "migrations" }
-  ]
+    {
+      "binding": "DB",
+      "database_name": "new-year-quiz",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": true,
+      "persist": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true
+    }
+  }
 }

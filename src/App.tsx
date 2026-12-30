@@ -24,12 +24,19 @@ const sorted=(p:P[])=>[...p].sort((a,b)=>b.score-a.score||b.correct-a.correct||a
 const withRanks=(players:P[])=>{const rank=sorted(players);return rank.map((p,i)=>({p,rank:rank.findIndex(x=>x.score===p.score&&x.correct===p.correct)+1,i}))};
 const plural=(n:number,one:string,few:string,many:string)=>n%100>=11&&n%100<=14?many:n%10===1?one:n%10>=2&&n%10<=4?few:many;
 const CONNECTION_ERROR="Соединение прервано. Восстанавливаем…";
-async function fetchTimed<T>(input:RequestInfo|URL, init:RequestInit={}){
- const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),8000);
+const ACTION_UNCONFIRMED="Не получили подтверждение. Проверяем состояние игры…";
+const ACTION_RECOVERED="Связь восстановлена. Проверь текущий экран; если команда не выполнилась, попробуй ещё раз.";
+const pause=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
+const temporaryStatus=(status:number)=>status===408||status===429||status>=500;
+async function fetchTimed<T>(input:RequestInfo|URL, init:RequestInit={},timeoutMs=12000){
+ const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),timeoutMs);
  try{
    const response=await fetch(input,{...init,signal:controller.signal});
    // Read the body before dropping the timeout as well.
-   return {response,data:response.status===304?null:await response.json() as T};
+   if(response.status===304)return {response,data:null};
+   const data=await response.json().catch(()=>null) as T|null;
+   if(response.ok&&!data)throw Error("Invalid API response");
+   return {response,data};
  }finally{clearTimeout(timeout)}
 }
 const stored=(key:string)=>{try{return localStorage.getItem(key)||""}catch{return ""}};
@@ -47,7 +54,7 @@ function VideoAsset({src,className="",autoplay=false}:{src:string;className?:str
  const [error,setError]=useState(false),[needsPlay,setNeedsPlay]=useState(false),ref=useRef<HTMLVideoElement>(null);
  useEffect(()=>{if(autoplay&&ref.current)ref.current.play().catch(()=>setNeedsPlay(true))},[autoplay,src]);
  if(error)return <div className="media-error" role="alert">Не удалось воспроизвести видео. Проверь файл или используй MP4 (H.264).</div>;
- return <div className="video-asset"><video ref={ref} className={"qimage "+className} src={src} controls playsInline preload="metadata" autoPlay={autoplay} onPlay={()=>setNeedsPlay(false)} onError={()=>setError(true)}/>{needsPlay&&<button className="btn secondary video-play" onClick={()=>ref.current?.play().catch(()=>setNeedsPlay(true))}><Play size={18}/> Включить видео</button>}</div>;
+ return <div className="video-asset"><video ref={ref} className={"qimage "+className} src={src} controls playsInline preload={autoplay?"metadata":"none"} autoPlay={autoplay} onPlay={()=>setNeedsPlay(false)} onError={()=>setError(true)}/>{needsPlay&&<button className="btn secondary video-play" onClick={()=>ref.current?.play().catch(()=>setNeedsPlay(true))}><Play size={18}/> Включить видео</button>}</div>;
 }
 function MediaAsset({image="",video="",className="",autoplay=false}:{image?:string;video?:string;className?:string;autoplay?:boolean}){return video?<VideoAsset key={video} src={video} className={className} autoplay={autoplay}/>:<ImageAsset src={image} className={className}/>}
 
@@ -58,43 +65,59 @@ export default function Home(){
  const [tvZoom,setTvZoom]=useState(()=>{const saved=Number(stored("quiz-tv-zoom"));return saved>=60&&saved<=140?Math.round(saved/10)*10:100});
  function changeTvZoom(value:number){const next=Math.max(60,Math.min(140,value));setTvZoom(next);remember("quiz-tv-zoom",String(next))}
  const questions=flattenBlocks(blocks);
- const initialized=useRef(false);const latest=useRef({code:"",revision:-1});const actionInFlight=useRef(false);
+ const initialized=useRef(false);const latest=useRef({code:"",revision:-1});const actionInFlight=useRef(false);const refreshRoom=useRef<()=>void>(()=>{});
  function updateState(s:State){if(latest.current.code===s.code&&latest.current.revision>s.revision)return;latest.current={code:s.code,revision:s.revision};setState(s);}
  useEffect(()=>{const p=new URLSearchParams(window.location.search);const r=p.get("role"),c=p.get("code")||"";setOrigin(window.location.origin);setShowMuzloto(r==="tv"&&p.get("view")==="muzloto");setCode(c);setTvCode(c);if(r==="host"||r==="tv"||r==="player"){setRole(r);setAuth(r==="host"?stored("quiz-host-"+c):r==="player"?stored("quiz-player-"+c):"");}setLastSession(stored("quiz-last-host"));setLastPlayer(stored("quiz-last-player"));try{const draft=JSON.parse(localStorage.getItem("quiz-draft")||"null");if(draft&&(Array.isArray(draft.blocks)||Array.isArray(draft.questions))){setBlocks(Array.isArray(draft.blocks)?(draft.blocks.length?importQuiz(draft.blocks):[]):(draft.questions.length?importQuiz(draft.questions):[]));setTitle(draft.title||"Новогодний квиз");setLimit(draft.limit||5)}}catch{}setReady(true)},[]);
  useEffect(()=>{if(ready&&role==="home"){try{localStorage.setItem("quiz-draft",JSON.stringify({blocks,title,limit}));setDraftWarning(false)}catch{setDraftWarning(true)}}},[ready,role,blocks,title,limit]);
  useEffect(()=>{
    if(!ready||showMuzloto||code.length!==6||role==="home"||role==="player"&&!auth)return;
-   let active=true,inFlight=false,revision=-1;
+   let active=true,inFlight=false,failed=0,timer:ReturnType<typeof setTimeout>|undefined;
+   let currentPhase:string|undefined;
    setConnection("pending");
+   const schedule=()=>{
+     if(!active)return;
+     const base=failed?Math.min(12000,1500*2**Math.min(failed,3)):document.hidden||currentPhase==="finished"?10000:role==="player"?3000:1800;
+     timer=setTimeout(poll,base+Math.random()*250);
+   };
+   const healthy=()=>{
+     failed=0;setConnection("online");
+     setError(previous=>previous===ACTION_UNCONFIRMED?ACTION_RECOVERED:previous===CONNECTION_ERROR?"":previous);
+   };
    const poll=async()=>{
-     if(inFlight)return;inFlight=true;
+     if(!active||inFlight)return;
+     clearTimeout(timer);
+     if(actionInFlight.current){schedule();return}
+     inFlight=true;
      try{
-       const editor=role==="host"&&!initialized.current;
+       const editor=role==="host"&&!!auth&&!initialized.current;
+       const revision=latest.current.code===code?latest.current.revision:-1;
        const {response:res,data}=await fetchTimed<State & {error?:string}>("/api/game?code="+encodeURIComponent(code)+(editor?"&editor=1":revision>=0?"&since="+revision:""),{headers:{"x-quiz-token":auth},cache:"no-store"});
        if(!active)return;
-       if(res.status===304){setConnection("online");return}
+       if(res.status===304){healthy();return}
        if(!res.ok){
-         setConnection(res.status>=500?"offline":"online");
-         setError(data?.error||"Не удалось загрузить комнату.");
-         if(res.status===404){setState(null);if(role==="player")setAuth("")}
-         return;
+         if(temporaryStatus(res.status)||res.status===404&&latest.current.code===code){
+           // Do not drop a live room, credentials, or score on a temporary error.
+           failed++;setConnection("offline");return;
+         }
+         failed++;setConnection("online");setError(data?.error||"Не удалось загрузить комнату.");return;
        }
        if(!data)throw Error("Empty response");
-       revision=data.revision;updateState(data);setConnection("online");
+       currentPhase=data.phase;
+       updateState(data);healthy();
        if(role==="host"&&!initialized.current&&(data.blocks||data.questions)){
          initialized.current=true;setBlocks(data.blocks??fromLegacyQuestions(data.questions??[]));setTitle(data.title);setLimit(data.limit)
        }
        if(role==="host"&&!data.isHost)setError("Открой панель в браузере, где была создана комната.");
-       if(role==="player"&&!data.me){
-         setAuth("");setError("Сессия не найдена. Введи имя для подключения.");
-       }
-     }catch{if(active)setConnection("offline")}finally{inFlight=false}
+       if(role==="player"&&!data.me){setAuth("");setError("Сессия не найдена. Введи имя для подключения.")}
+     }catch{if(active){failed++;setConnection("offline")}}
+     finally{inFlight=false;schedule()}
    };
    const lost=()=>setConnection("offline");
-   const restored=()=>{poll()};
+   const restored=()=>{if(!document.hidden){clearTimeout(timer);poll()}};
+   refreshRoom.current=restored;
    window.addEventListener("offline",lost);window.addEventListener("online",restored);document.addEventListener("visibilitychange",restored);
-   poll();const t=setInterval(poll,role==="player"?2200:1400);
-   return()=>{active=false;clearInterval(t);window.removeEventListener("offline",lost);window.removeEventListener("online",restored);document.removeEventListener("visibilitychange",restored)}
+   poll();
+   return()=>{active=false;clearTimeout(timer);refreshRoom.current=()=>{};window.removeEventListener("offline",lost);window.removeEventListener("online",restored);document.removeEventListener("visibilitychange",restored)}
  },[ready,role,code,auth,showMuzloto]);
  function setRoute(r:string,c:string){setShowMuzloto(false);setRole(r);setCode(c);initialized.current=false;const path=r==="home"?"/":"/?role="+r+(c?"&code="+encodeURIComponent(c):"");history.replaceState({}, "",path)}
  function toggleMuzloto(open:boolean){
@@ -106,14 +129,26 @@ export default function Home(){
  async function api(action:string,body:any={},tokenOverride?:string){
    if(actionInFlight.current)return null;
    actionInFlight.current=true;setBusy(true);setError("");
+   const expected=role==="host"&&state&&["start","open","skip","reveal","scores","next","restart"].includes(action)?{expectedPhase:state.phase,expectedIndex:state.index}:{};
+   const requestId=crypto.randomUUID();
+   const payload=JSON.stringify({action,code,...expected,...body,requestId});
    try{
-     const expected=role==="host"&&state&&["start","open","skip","reveal","scores","next","restart"].includes(action)?{expectedPhase:state.phase,expectedIndex:state.index}:{};
-     const {response:res,data}=await fetchTimed<{state:State;code?:string;token:string;error?:string}>("/api/game",{method:"POST",headers:{"content-type":"application/json","x-quiz-token":tokenOverride??auth},body:JSON.stringify({action,code,...expected,...body})});
-     if(!res.ok||!data){setError(data?.error||"Ошибка");if(res.status>=500)setConnection("offline");return null}
-     if(data.state)updateState(data.state);
-     setConnection("online");return data as {state:State;code?:string;token:string};
-   }catch{setConnection("offline");setError("Не получили подтверждение. После восстановления проверь текущий экран и попробуй ещё раз.");return null}
-   finally{actionInFlight.current=false;setBusy(false)}
+     // The server records request IDs atomically with mutations. Replay the same
+     // command on a transient failure, never generate a new ID on retry.
+     for(let attempt=0;attempt<(action==="create"?1:3);attempt++){
+       try{
+         const {response:res,data}=await fetchTimed<{state:State;code?:string;token:string;error?:string;retryable?:boolean}>("/api/game",{method:"POST",headers:{"content-type":"application/json","x-quiz-token":tokenOverride??auth},body:payload},15000);
+         if(res.ok&&data?.state){updateState(data.state);setConnection("online");setError("");return data}
+         if(!temporaryStatus(res.status)&&!data?.retryable){
+           setError(data?.error||"Ошибка запроса ("+res.status+").");return null;
+         }
+         setConnection("offline");
+       }catch{setConnection("offline")}
+       setError(ACTION_UNCONFIRMED);
+       if(action!=="create"&&attempt<2)await pause(400*2**attempt+Math.random()*200);
+     }
+     return null;
+   }finally{actionInFlight.current=false;setBusy(false);refreshRoom.current()}
  }
  async function create(){const d=await api("create",{blocks,title,limit});if(d){remember("quiz-host-"+d.state.code,d.token);remember("quiz-last-host",d.state.code);setLastSession(d.state.code);setAuth(d.token);setRoute("host",d.state.code);setTab("game")}}
  async function join(){
@@ -148,3 +183,4 @@ export default function Home(){
  if(role==="host")return <main className="app-shell"><header className="topbar"><Logo/><div className="top-actions"><button className="btn secondary" onClick={home}><ArrowLeft size={17}/> На главную</button><a className="btn primary" href={tv} target="_blank" rel="noreferrer"><Monitor size={19}/> Открыть телевизор</a></div></header><div className="workspace"><div className="workspace-title"><div><div className="eyebrow"><span className="live-dot"/> КОМНАТА {code}</div><h1>{state?.title||title}</h1><p>Панель управления ведущего</p></div><div className="room-pill"><span>Код игры</span><strong>{code}</strong><button onClick={copy} title="Копировать ссылку игрока"><Copy size={19}/></button></div></div><ConnectionNotice connection={connection}/>{error&&<div className="error">{error}</div>}{!state?<div className="panel"><p>Подключаем комнату…</p></div>:!state.isHost?<div className="panel"><h2>Нужен ключ ведущего</h2><p>Управление доступно в браузере, в котором была создана комната.</p><a className="btn secondary" href={tv}>Открыть телевизор</a></div>:<><div className="tabs"><button className={tab==="game"?"active":""} disabled={mediaBusy} onClick={()=>setTab("game")}><Play size={17}/> Игра</button><button className={tab==="questions"?"active":""} onClick={()=>setTab("questions")} disabled={mediaBusy||phase!=="lobby"}><ListChecks size={18}/> Блоки и вопросы <span className="pill">{total}</span></button><button className={tab==="settings"?"active":""} onClick={()=>setTab("settings")} disabled={mediaBusy||phase!=="lobby"}><Settings size={17}/> Настройки</button></div>{tab==="questions"&&phase==="lobby"?<div className="panel"><BlockEditor blocks={blocks} setBlocks={setBlocks} busy={busy||mediaBusy} onUploadBusy={setMediaBusy} onSave={async()=>{if(await api("update",{blocks,title,limit}))setTab("game")}}/></div>:tab==="settings"&&phase==="lobby"?<div className="panel config-panel"><h2>Настройки игры</h2>{config}<Button disabled={busy||mediaBusy} onClick={async()=>{if(await api("update",{blocks,title,limit}))setTab("game")}}>Сохранить настройки</Button></div>:<div className="hostgrid"><section className="panel hostmain"><div className="sectionhead"><div><div className="eyebrow">{phase==="lobby"?"ПОДКЛЮЧЕНИЕ":phase==="finished"?"ФИНАЛ":phase==="intro"?"БЛОК "+((state.block?.index??0)+1):"ВОПРОС "+(state.index+1)+" ИЗ "+state.total}</div><h2>{phase==="lobby"?"Комната готова":phase==="finished"?"Квиз завершён":phase==="intro"?"Начало блока":phase==="scores"?"Турнирная таблица":phase==="reveal"?"Правильный ответ":"Вопрос открыт"}</h2></div><span className={"status "+phase}><span/>{phase==="lobby"?"Ожидание":phase==="question"?"Идёт игра":phase==="finished"?"Завершено":"Пауза"}</span></div>{phase==="lobby"?<><div className="invitation"><QR url={link}/><div><div className="eyebrow">ПОДКЛЮЧЕНИЕ ТЕЛЕФОНОВ</div><strong className="bigcode">{code}</strong><p>Игроки сканируют QR-код или открывают ссылку.</p><Button className="secondary" onClick={copy}><Copy size={17}/>{copied?"Скопировано":"Копировать ссылку"}</Button><a className="player-link" href={link} target="_blank" rel="noreferrer">Открыть экран игрока</a></div></div><div className="host-block-summary"><span className="pill">{state.blockCount??blocks.filter(b=>b.questions.length).length} игровых блоков</span><span className="pill">{state.total} {plural(state.total,"вопрос","вопроса","вопросов")}</span></div><div className="start-actions"><div><strong>{state.players.length} из {state.limit} готовы</strong><small>Начать можно, когда подключится хотя бы один игрок.</small></div><Button disabled={locked||state.players.length===0} onClick={()=>api("start")}><Play size={18}/> Начать игру</Button></div></>:phase==="intro"?<><div className="host-intro"><BlockIntro block={state.block}/></div><div className="control-row"><small>Игроки увидят заставку, пока ты не откроешь вопрос.</small><Button disabled={locked} onClick={()=>api("open")}><Play size={18}/> Открыть первый вопрос</Button></div></>:phase==="scores"||phase==="finished"?<><Board players={state.players} final={phase==="finished"}/><div className="control-row">{phase==="scores"?<Button disabled={locked} onClick={()=>api("next")}>{nextLabel}</Button>:<Button className="secondary" disabled={locked} onClick={()=>{if(confirm("Начать новую игру с теми же игроками? Баллы будут сброшены."))api("restart")}}><RefreshCw size={18}/> Играть снова</Button>}</div></>:q?<><div className="question-preview">{roundLabel&&<div className="block-meta"><span className="pill">{roundLabel}</span><span className="muted">{roundQuestion}</span></div>}<div className="sectionhead"><span className="eyebrow">ПРЕВЬЮ ВОПРОСА</span><span className="timer">{phase==="question"?"Приём открыт":"Закрыт"}</span></div><h3>{q.text}</h3><MediaAsset image={currentImage} video={currentVideo}/><Options q={q} phase={phase==="reveal"?"reveal":undefined} counts={phase==="reveal"?stats:undefined} compact/><div className="answer-key"><CheckCircle size={18}/> Правильный ответ: {q.correct!==undefined?letters[q.correct]+" — "+q.options[q.correct]:""}</div>{phase==="reveal"&&q.explanation&&<p>{q.explanation}</p>}</div>{phase==="question"?<><div className="progress" role="progressbar" aria-label="Получено ответов" aria-valuenow={state.answered} aria-valuemax={state.players.length||1}><div style={{width:100*state.answered/(state.players.length||1)+"%"}}/></div><div className="control-row"><div><strong>Ответили {state.answered} / {state.players.length}</strong><small>{state.answered===state.players.length?"Все ответили":"Ожидаем ответы"}</small></div><Button disabled={locked} onClick={()=>{if(allAnswered||confirm("Ответили не все игроки. Закрыть приём ответов?"))api("reveal")}}><Check size={19}/> Раскрыть ответ</Button></div><button className="skip-question" disabled={locked} onClick={()=>{if(confirm("Пропустить вопрос? Ответы на него не будут засчитаны."))api("skip")}}>Пропустить вопрос без баллов</button></>:<div className="control-row"><Button className="secondary" onClick={()=>api("scores")} disabled={locked}><Trophy size={18}/> Рейтинг</Button><Button onClick={()=>api("next")} disabled={locked}>{nextLabel}</Button></div>}</>:null}</section><aside className="panel roster"><div className="sectionhead"><h3><Users size={19}/> Игроки</h3><span className="pill">{state.players.length} / {state.limit}</span></div>{state.players.length?[...state.players].sort((a,b)=>phase==="question"?Number(a.answered)-Number(b.answered):0).map((p,i)=><div className={"roster-row "+(phase==="question"&&!p.answered?"waiting":"")} key={p.id}><span className={"avatar avatar"+i%5}>{p.name[0].toUpperCase()}</span><div><strong>{p.name}</strong><small>{phase==="lobby"?"Подключён":phase==="intro"?"Готов к блоку":phase==="question"?(p.answered?"Ответ принят":"Ожидаем ответ"):p.score+" баллов"}</small></div>{phase==="lobby"?<button className="bare-icon" title="Удалить игрока" disabled={locked} onClick={()=>api("remove",{id:p.id})}><X size={17}/></button>:p.answered?<CheckCircle className="success" size={20}/>:null}</div>):<div className="empty"><Users size={36}/><p>Пока нет игроков</p><small>Подключённые участники появятся здесь.</small></div>}<div className="host-tip"><CircleHelp size={19}/><div><strong>Совет ведущему</strong><p>Открой экран телевизора и нажми «Музыка», чтобы включить праздничный фон. Громкость регулируется на ТВ.</p></div></div></aside></div>}</>}</div></main>;
  return <main className="app-shell"><header className="topbar"><Logo/><div className="top-actions">{lastSession&&<Button className="secondary" onClick={resume}><RefreshCw size={17}/> Вернуться к игре</Button>}<Button className="secondary" onClick={openPlayer}><Smartphone size={18}/> Я игрок</Button></div></header><div className="workspace home-workspace"><div className="hero"><div><div className="eyebrow"><Sparkles size={16}/> ИГРА ДЛЯ КОМПАНИИ</div><h1>Новогодний<br/>квиз<span className="dot">.</span></h1><p>Ты — ведущий. Вопросы — на телевизоре.<br className="wide-only"/> Ответы — на телефонах.</p></div><div className="hero-art" aria-hidden="true"><span className="hero-year">2027</span></div></div><div className="tabs"><button className={tab==="game"?"active":""} disabled={mediaBusy} onClick={()=>setTab("game")}><Settings size={18}/> Настройки игры</button><button className={tab==="questions"?"active":""} onClick={()=>setTab("questions")}><ListChecks size={18}/> Блоки и вопросы <span className="pill">{blocks.length} / {questions.length}</span></button></div>{error&&<div className="error">{error}</div>}{draftWarning&&<div className="error">Не удалось сохранить черновик в браузере. Экспортируй блоки и вопросы в JSON, чтобы не потерять изменения.</div>}{tab==="questions"?<div className="panel"><BlockEditor blocks={blocks} setBlocks={setBlocks} busy={busy||mediaBusy} onUploadBusy={setMediaBusy}/><div className="bottom-actions"><Button className="secondary" disabled={mediaBusy} onClick={()=>{if(confirm("Заменить текущие блоки демонстрационными?"))setBlocks(sampleBlocks)}}><RefreshCw size={16}/> Вернуть примеры</Button><Button onClick={create} disabled={busy||mediaBusy||questions.length===0}><Play size={18}/> Создать комнату</Button></div></div>:<div className="homegrid"><section className="panel setup"><div className="sectionhead"><h2>Создай игру</h2><span className="pill"><Users size={15}/> {limit} игроков</span></div>{config}<Button className="wide" disabled={busy||mediaBusy||questions.length===0} onClick={create}><Play size={19}/> {busy?"Создание…":"Создать комнату"}</Button><button className="textbtn" onClick={()=>setTab("questions")}><Pencil size={16}/> Управлять блоками и вопросами</button></section><section className="panel preview-panel"><div className="sectionhead"><h3><Monitor size={19}/> Экран телевизора</h3><span className="pill">Предпросмотр</span></div><div className="preview"><div className="preview-top"><span>{blocks.find(b=>b.questions.length)?.title||"✳ КВИЗ"}</span><span>01 / {String(questions.length).padStart(2,"0")}</span></div><div className="preview-inner"><h3>{questions[0]?.text||"Твой первый вопрос"}</h3><MediaAsset image={questions[0]?.image} video={questions[0]?.video}/><Options q={questions[0]||null} compact/></div><div className="preview-bottom"><span><Users size={13}/> 0 / {limit}</span><span>Без таймера</span></div></div><div className="preview-caption"><Smartphone size={20}/><div><strong>Игроки подключатся по QR-коду</strong><small>На телефоне — четыре кнопки для ответов.</small></div></div></section></div>}<footer className="home-footer"><span>✳</span> Новогодняя ночь · Квиз для друзей</footer></div></main>
 }
+

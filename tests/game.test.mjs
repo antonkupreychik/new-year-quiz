@@ -150,3 +150,62 @@ test('question and reveal videos stay separate and private until reveal',async()
  await send('reveal',{code},host);assert.equal((await get()).question.answerVideo,answerVideo);
  assert.equal((await send('create',{title:'Bad',limit:5,questions:[{...qs[0],video:'javascript:alert(1)'}]}))[0],400);
 });
+
+
+test('29 questions: 5 concurrent phones, host and TV, retry lost replies and retain exact totals',async()=>{
+ const db=database();
+ const send=async(action,body={},auth='')=>{
+   const r=await POST(new Request('https://test/api/game',{method:'POST',headers:{'x-quiz-token':auth},body:JSON.stringify({action,...body})}),db);
+   return {status:r.status,...await r.json()};
+ };
+ const questions=Array.from({length:29},(_,i)=>({...qs[0],id:'q'+i,text:'Question '+(i+1),correct:i%4,image:'/api/media/11111111-1111-4111-8111-111111111111',answerImage:'/api/media/22222222-2222-4222-8222-222222222222',...(i===15?{answerVideo:'/api/media/33333333-3333-4333-8333-333333333333'}:{})}));
+ const blocks=[0,6,12,18,24].map((start,i)=>({id:'block-'+i,title:'Block '+i,questions:questions.slice(start,start+6)}));
+ const host=await send('create',{blocks,limit:5,title:'Stress'}),{code,token}=host;
+ assert.equal(host.status,200);
+ const phones=await Promise.all(Array.from({length:5},(_,i)=>send('join',{code,name:'Player '+i,requestId:crypto.randomUUID()},crypto.randomUUID()+crypto.randomUUID().slice(0,8))));
+ assert.ok(phones.every(p=>p.status===200));
+ const auths=[token,'',...phones.map(p=>p.token)];
+ const poll=async(auth,since)=>{
+   const r=await GET(new Request('https://test/api/game?code='+code+(since===undefined?'':'&since='+since),{headers:{'x-quiz-token':auth}}),db);
+   return r.status===304?{status:304}:{status:r.status,...await r.json()};
+ };
+ const allPoll=async(since)=>Promise.all(auths.map(auth=>poll(auth,since)));
+ let state=(await send('start',{code,requestId:crypto.randomUUID(),expectedPhase:'lobby',expectedIndex:-1},token)).state;
+ for(let i=0;i<questions.length;i++){
+   if(state.phase==='intro')state=(await send('open',{code,requestId:crypto.randomUUID(),expectedPhase:'intro',expectedIndex:i},token)).state;
+   assert.equal(state.phase,'question');assert.equal(state.index,i);
+   const initial=await allPoll();
+   assert.ok(initial.every(s=>s.status===200&&s.index===i&&s.phase==='question'));
+   assert.equal(initial[1].question.correct,undefined);
+   assert.ok((await allPoll(state.revision)).every(s=>s.status===304));
+   const voteIds=phones.map(()=>crypto.randomUUID());
+   const votes=await Promise.all(phones.map((p,j)=>send('answer',{code,index:i,choice:j<4?i%4:(i+1)%4,requestId:voteIds[j]},p.token)));
+   assert.ok(votes.every(v=>v.status===200));
+   const voted=await allPoll();
+   assert.ok(voted.every(s=>s.answered===5));
+   const revealId=crypto.randomUUID(),revealBody={code,requestId:revealId,expectedPhase:'question',expectedIndex:i};
+   const revealed=await send('reveal',revealBody,token);assert.equal(revealed.status,200);
+   // Simulate the HTTP response being lost after D1 commits.
+   const replay=await send('reveal',revealBody,token);assert.equal(replay.status,200);assert.equal(replay.state.revision,revealed.state.revision);
+   assert.ok(replay.state.players.filter(p=>p.name!=="Player 4").every(p=>p.score===(i+1)*1000));
+   assert.equal(replay.state.players.find(p=>p.name==="Player 4").score,0);
+   const shown=await allPoll();assert.ok(shown.every(s=>s.phase==='reveal'&&s.question.correct===i%4));
+   const nextBody={code,requestId:crypto.randomUUID(),expectedPhase:'reveal',expectedIndex:i};
+   const next=await send('next',nextBody,token);assert.equal(next.status,200);state=next.state;
+   const repeated=await send('next',nextBody,token);assert.equal(repeated.status,200);assert.equal(repeated.state.revision,state.revision);assert.equal(repeated.state.index,state.index);
+   // An old answer received after advancing must not be counted on the next question.
+   const late=await send('answer',{code,index:i,choice:i%4,requestId:voteIds[0]},phones[0].token);
+   assert.equal(late.status,200);assert.equal(late.state.revision,state.revision);
+ }
+ assert.equal(state.phase,'finished');assert.deepEqual(state.players.map(p=>p.score).sort((a,b)=>a-b),[0,29000,29000,29000,29000]);
+ const final=await allPoll();
+ assert.ok(final.every(s=>s.status===200&&s.phase==='finished'));
+});
+
+test('database failure is a retryable service error, not an invalid request',async()=>{
+ const db={prepare(){throw Error('D1 transient outage')}};
+ const read=await GET(new Request('https://test/api/game?code=123456'),db);
+ assert.equal(read.status,503);assert.equal((await read.json()).retryable,true);
+ const vote=await POST(new Request('https://test/api/game',{method:'POST',body:JSON.stringify({action:'answer',code:'123456',index:0,choice:1})}),db);
+ assert.equal(vote.status,503);assert.equal((await vote.json()).retryable,true);
+});

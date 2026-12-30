@@ -24,17 +24,29 @@ function getRange(header:string|null,size:number):{start:number;end:number;parti
   if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||start>=size||end<start)return null;
   return {start,end,partial:true};
 }
-function bytesOf(value:unknown):Uint8Array{
-  if(value instanceof Uint8Array)return value;
-  if(value instanceof ArrayBuffer)return new Uint8Array(value);
-  if(Array.isArray(value))return Uint8Array.from(value);
-  throw Error("Media data missing");
+// D1 represents BLOB results as large JS number arrays. Request only the
+// necessary byte slice as hex; the SQL engine handles the expensive conversion.
+const READ_SLICE=512*1024;
+const VIDEO_RANGE_LIMIT=1024*1024;
+function bytesFromHex(hex:string):Uint8Array{
+  const native=(Uint8Array as typeof Uint8Array&{fromHex?:(value:string)=>Uint8Array}).fromHex;
+  if(native)return native.call(Uint8Array,hex);
+  const bytes=new Uint8Array(hex.length/2);
+  for(let i=0;i<bytes.length;i++){
+    const hi=hex.charCodeAt(2*i),lo=hex.charCodeAt(2*i+1);
+    bytes[i]=((hi>57?hi-55:hi-48)<<4)|(lo>57?lo-55:lo-48);
+  }
+  return bytes;
 }
 async function streamMedia(req:Request,db:D1Database,m:Media){
   if(!m.completed)return error("Файл ещё не загружен.",404);
   const r=getRange(req.headers.get("range"),m.size);
   if(!r)return new Response(null,{status:416,headers:{"Content-Range":"bytes */"+m.size,"Accept-Ranges":"bytes"}});
-  const headers=new Headers({"Content-Type":m.mime,"Content-Length":String(r.end-r.start+1),"Accept-Ranges":"bytes","Cache-Control":"private, max-age=3600","X-Content-Type-Options":"nosniff","Content-Disposition":"inline","Referrer-Policy":"no-referrer"});
+  // Browsers ask for bytes=N- when streaming. Serve bounded chunks instead
+  // of putting a whole large video into one Free-plan Worker invocation.
+  if(r.partial&&VIDEO_TYPES.includes(m.mime)&&/^bytes=\d+-$/.test(req.headers.get("range")?.trim()||""))
+    r.end=Math.min(r.end,r.start+VIDEO_RANGE_LIMIT-1);
+  const headers=new Headers({"Content-Type":m.mime,"Content-Length":String(r.end-r.start+1),"Accept-Ranges":"bytes","Cache-Control":"private, max-age=86400, immutable","X-Content-Type-Options":"nosniff","Content-Disposition":"inline","Referrer-Policy":"no-referrer"});
   if(r.partial)headers.set("Content-Range",`bytes ${r.start}-${r.end}/${m.size}`);
   if(req.method==="HEAD")return new Response(null,{status:r.partial?206:200,headers});
   let offset=r.start;
@@ -42,14 +54,14 @@ async function streamMedia(req:Request,db:D1Database,m:Media){
     async pull(controller){
       if(offset>r.end){controller.close();return;}
       try{
-        const part=Math.floor(offset/MEDIA_CHUNK);
-        const row=await db.prepare("SELECT data FROM quiz_media_chunks WHERE media_id=? AND part=?").bind(m.id,part).first<{data:unknown}>();
-        if(!row)throw Error("Missing media part");
-        const bytes=bytesOf(row.data),from=offset-part*MEDIA_CHUNK,to=Math.min(bytes.length,r.end-part*MEDIA_CHUNK+1);
-        if(to<=from)throw Error("Invalid media part");
-        controller.enqueue(bytes.subarray(from,to));offset+=to-from;
+        const part=Math.floor(offset/MEDIA_CHUNK),from=offset-part*MEDIA_CHUNK;
+        const count=Math.min(READ_SLICE,MEDIA_CHUNK-from,r.end-offset+1);
+        const row=await db.prepare("SELECT hex(substr(data,?,?)) AS hex_data FROM quiz_media_chunks WHERE media_id=? AND part=?").bind(from+1,count,m.id,part).first<{hex_data:string}>();
+        if(!row||row.hex_data.length!==count*2)throw Error("Missing media part");
+        const bytes=bytesFromHex(row.hex_data);
+        controller.enqueue(bytes);offset+=bytes.length;
         if(offset>r.end)controller.close();
-      }catch(e){controller.error(e);}
+      }catch(e){console.error("quiz.media_stream_error",{mediaId:m.id,offset,message:e instanceof Error?e.message:"Stream error"});controller.error(e);}
     }
   });
   return new Response(stream,{status:r.partial?206:200,headers});
@@ -93,5 +105,6 @@ export async function handleMedia(req:Request,db:D1Database):Promise<Response>{
     return success();
   }
   return error("Неподдерживаемый запрос.",405);
- }catch(e){return error("Не удалось обработать медиафайл. Попробуй ещё раз.",500);}
+ }catch(e){console.error("quiz.media_error",{method:req.method,message:e instanceof Error?e.message.slice(0,300):"Unknown error"});return error("Не удалось обработать медиафайл. Попробуй ещё раз.",503);}
 }
+
