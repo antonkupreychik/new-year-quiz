@@ -49,3 +49,12 @@ test('rejects forbidden formats, oversized files, invalid signatures, and allows
  assert.equal((await req(image.url+'/finish','POST',null,{'x-upload-token':image.token})).status,200);
  assert.deepEqual(new Uint8Array(await (await req(image.url)).arrayBuffer()),jpg);
 });
+
+test('400 MiB media budget applies across uploads and cancellation releases reservations',async()=>{
+ const req=client(), start=()=>req('/api/media','POST',JSON.stringify({mime:'video/mp4',size:MAX_VIDEO_BYTES}));
+ const reservations=[];
+ for(let i=0;i<20;i++){const res=await start();assert.equal(res.status,200);reservations.push(await res.json())}
+ assert.equal((await start()).status,507);
+ const first=reservations[0];assert.equal((await req(first.url,'DELETE',null,{'x-upload-token':first.token})).status,200);
+ assert.equal((await start()).status,200);
+});

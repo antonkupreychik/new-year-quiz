@@ -1,5 +1,6 @@
 import { MEDIA_CHUNK, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, VIDEO_TYPES, IMAGE_TYPES } from "../src/media.ts";
-const STORAGE_CAP = 250 * 1024 * 1024;
+// Leave headroom below the D1 Free per-database limit for rooms, indexes and SQLite overhead.
+export const STORAGE_CAP = 400 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 type Media = {id:string;upload_token:string;mime:string;size:number;completed:number;created:number};
 const error = (message:string,status=400)=>Response.json({error:message},{status,headers:{"Cache-Control":"no-store"}});

@@ -1,5 +1,5 @@
 import { GET, POST } from "./game";
-import { handleMedia } from "./media";
+import { handleMedia, STORAGE_CAP } from "./media";
 interface Env { DB: D1Database; ASSETS: Fetcher }
 export default {
  async fetch(request:Request, env:Env):Promise<Response> {
@@ -8,7 +8,7 @@ export default {
      try {
        await env.DB.prepare("SELECT 1 FROM rooms LIMIT 1").first();
        await env.DB.prepare("SELECT 1 FROM quiz_media LIMIT 1").first();
-       return Response.json({status:"ok",database:"ready"},{headers:{"Cache-Control":"no-store"}});
+       return Response.json({status:"ok",database:"ready",mediaLimitBytes:STORAGE_CAP},{headers:{"Cache-Control":"no-store"}});
      } catch {
        return Response.json({status:"unavailable",database:"not_ready"},{status:503,headers:{"Cache-Control":"no-store"}});
      }
