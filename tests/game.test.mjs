@@ -58,7 +58,7 @@ test('block CRUD, reordered rounds, no time limit, answer image hidden until rev
  const db=database();
  const send=async(action,body={},token='')=>{const r=await POST(new Request('https://test/api/game',{method:'POST',headers:{'x-quiz-token':token},body:JSON.stringify({action,...body})}),db);return [r.status,await r.json()]};
  const get=async(code,token='',include=false)=>{const r=await GET(new Request('https://test/api/game?code='+code+(include?'&editor=1':''),{headers:{'x-quiz-token':token}}),db);return await r.json()};
- const qa={...qs[0],id:'qa',text:'First question',image:'https://example.test/question.jpg',answerImage:'https://example.test/answer.jpg'};
+ const qa={...qs[0],id:'qa',text:'First question',image:'https://example.test/question.jpg',answerImage:'https://example.test/answer.jpg',video:'/api/media/11111111-1111-4111-8111-111111111111',answerVideo:'/api/media/22222222-2222-4222-8222-222222222222'};
  const qb={...qs[1],id:'qb',text:'Second question',answerImage:'https://example.test/answer-b.jpg'};
  const qc={...qs[0],id:'qc',text:'Third question'};
  const draft=[{id:'a',title:'Round A',questions:[qa,qb]},{id:'empty',title:'Empty draft',questions:[]},{id:'b',title:'Round B',questions:[qc]}];
@@ -137,4 +137,16 @@ test('reconnect after a lost join response, skip, stale commands, and conditiona
  await send('skip',{code,expectedPhase:'question',expectedIndex:1},host);
  const end=await (await get(code,token)).json();
  assert.equal(end.phase,'finished');assert.equal(end.question,null);assert.equal(end.me.score,0);
+});
+
+test('question and reveal videos stay separate and private until reveal',async()=>{
+ const db=database();
+ const send=async(action,body={},token='')=>{const r=await POST(new Request('https://test/api/game',{method:'POST',headers:{'x-quiz-token':token},body:JSON.stringify({action,...body})}),db);return [r.status,await r.json()]};
+ const video='/api/media/11111111-1111-4111-8111-111111111111',answerVideo='/api/media/22222222-2222-4222-8222-222222222222';
+ const [status,c]=await send('create',{title:'Media',limit:5,questions:[{...qs[0],video,answerVideo}]});assert.equal(status,200);const code=c.code,host=c.token;
+ await send('join',{code,name:'Player'});await send('start',{code},host);await send('open',{code},host);
+ const get=async()=>await (await GET(new Request('https://test/api/game?code='+code),db)).json();
+ const before=(await get()).question;assert.equal(before.video,video);assert.equal(before.answerVideo,undefined);
+ await send('reveal',{code},host);assert.equal((await get()).question.answerVideo,answerVideo);
+ assert.equal((await send('create',{title:'Bad',limit:5,questions:[{...qs[0],video:'javascript:alert(1)'}]}))[0],400);
 });

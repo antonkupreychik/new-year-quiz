@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Music, VolumeX } from "lucide-react";
 
 const levelFor = (phase: string) => phase === "question" ? .38 : phase === "reveal" ? .12 : .85;
-export default function TvMusic({phase}:{phase:string}){
+export default function TvMusic({phase,silent=false}:{phase:string;silent?:boolean}){
   const audio=useRef<HTMLAudioElement>(null);
   const [playing,setPlaying]=useState(false);
   const [volume,setVolume]=useState(()=>{
@@ -10,14 +10,14 @@ export default function TvMusic({phase}:{phase:string}){
   });
   const [error,setError]=useState("");
   useEffect(()=>{
-    if(audio.current)audio.current.volume=volume/100*levelFor(phase);
+    if(audio.current)audio.current.volume=silent?0:volume/100*levelFor(phase);
     try{localStorage.setItem("quiz-music-volume",String(volume))}catch{}
-  },[phase,volume]);
+  },[phase,volume,silent]);
   async function toggle(){
     const a=audio.current;if(!a)return;
     if(!a.paused){a.pause();return;}
     setError("");
-    try{a.volume=volume/100*levelFor(phase);await a.play()}catch{setError("Не удалось включить музыку. Проверь звук и повтори.");}
+    try{a.volume=silent?0:volume/100*levelFor(phase);await a.play()}catch{setError("Не удалось включить музыку. Проверь звук и повтори.");}
   }
   return <div className="music-controls">
     <audio ref={audio} src="/quiz-music.mp3" preload="none" loop onPlay={()=>setPlaying(true)} onPause={()=>setPlaying(false)} onError={()=>{setPlaying(false);setError("Музыка недоступна.");}}/>

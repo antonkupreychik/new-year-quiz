@@ -1,3 +1,4 @@
+import { MEDIA_PATH } from "../src/media.ts";
 import { type Question, type QuizBlock, fromLegacyQuestions, flattenBlocks, playableBlocks, questionAt, MAX_BLOCKS, MAX_QUESTIONS } from "../src/quiz.ts";
 type Player = { id: string; name: string; token: string; score: number; correct: number };
 type Answer = { choice: number; at: number; points?: number };
@@ -12,18 +13,23 @@ function validateQuestions(input:unknown, blockTitle:string, usedIds:Set<string>
     if(!q||typeof q.text!=="string"||!q.text.trim()||q.text.length>350)throw Error("Заполни текст"+where);
     if(!Array.isArray(q.options)||q.options.length!==4||q.options.some((v:unknown)=>typeof v!=="string"||!v.trim()||v.length>180))throw Error("Заполни четыре варианта"+where);
     if(!Number.isInteger(q.correct)||q.correct<0||q.correct>3)throw Error("Выбери верный ответ"+where);
-    const image=validateImage(q.image,where), answerImage=validateImage(q.answerImage,where);
+    const image=validateImage(q.image,where), answerImage=validateImage(q.answerImage,where), video=validateVideo(q.video,where), answerVideo=validateVideo(q.answerVideo,where);
     const id=validId(q.id)?q.id:crypto.randomUUID();
     if(usedIds.has(id))throw Error("Повторяется ID вопроса"+where);
     usedIds.add(id);
-    return {id,text:q.text.trim(),image,answerImage,options:q.options.map((x:string)=>x.trim()),correct:q.correct,explanation:String(q.explanation||"").slice(0,500)};
+    return {id,text:q.text.trim(),image,answerImage,video,answerVideo,options:q.options.map((x:string)=>x.trim()),correct:q.correct,explanation:String(q.explanation||"").slice(0,500)};
   });
 }
 function validateImage(value:unknown,where:string):string{
   const image=String(value||"");
-  if(image&&!(image.startsWith("/quiz-")||/^https:\/\//.test(image)||/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image)))throw Error("Используй HTTPS-ссылку или загрузи изображение"+where);
+  if(image&&!(MEDIA_PATH.test(image)||image.startsWith("/quiz-")||/^https:\/\//.test(image)||/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image)))throw Error("Используй HTTPS-ссылку или загрузи изображение"+where);
   if(image.length>180000)throw Error("Слишком большое изображение"+where);
   return image;
+}
+function validateVideo(value:unknown,where:string):string{
+  const video=String(value||"");
+  if(video&&(video.length>2048||!(MEDIA_PATH.test(video)||/^https:\/\//.test(video))))throw Error("Загрузи видео или укажи HTTPS-ссылку"+where);
+  return video;
 }
 const validId=(id:unknown):id is string=>typeof id==="string"&&/^[a-zA-Z0-9_-]{1,100}$/.test(id);
 function validateBlocks(input:unknown,legacy:unknown):QuizBlock[]{
@@ -51,7 +57,7 @@ function view(room:Room, auth:string, includeQuestions=true, revision=0) {
   const host=auth===room.host, player=room.players.find(p=>p.token===auth), current=questionAt(room.blocks,room.index),q=current?.question;
   const revealed=["reveal","scores","finished"].includes(room.phase);
   const showQ=q && (room.phase==="question"||room.phase==="reveal");
-  const question=showQ ? {text:q.text,image:q.image,options:q.options,...(host||revealed?{correct:q.correct,explanation:q.explanation,answerImage:q.answerImage||""}:{})}:null;
+  const question=showQ ? {text:q.text,image:q.image,video:q.video||"",options:q.options,...(host||revealed?{correct:q.correct,explanation:q.explanation,answerImage:q.answerImage||"",answerVideo:q.answerVideo||""}:{})}:null;
   const players=room.players.map(p=>({id:p.id,name:p.name,score:p.score,correct:p.correct,answered:!!room.answers[p.id],...(host||revealed?{choice:room.answers[p.id]?.choice,points:room.answers[p.id]?.points}:{})}));
   return {revision,code:room.code,title:room.title,limit:room.limit,phase:room.phase,index:room.index,total:flattenBlocks(room.blocks).length,block:current?.block??null,blockCount:playableBlocks(room.blocks).length,nextBlockTitle:current&&questionAt(room.blocks,room.index+1)?.block.id!==current.block.id?questionAt(room.blocks,room.index+1)?.block.title??null:null,question,players,answered:players.filter(p=>p.answered).length,started:room.started,deadline:room.deadline,serverNow:Date.now(),speedBonus:false,me:player?{id:player.id,name:player.name,score:player.score,answer:room.answers[player.id]??null}:null,isHost:host,...(host&&includeQuestions?{blocks:room.blocks,questions:flattenBlocks(room.blocks)}:{})};
 }
